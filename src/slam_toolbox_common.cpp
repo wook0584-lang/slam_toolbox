@@ -399,29 +399,68 @@ LaserRangeFinder * SlamToolbox::getLaser(
 }
 
 /*****************************************************************************/
+/**
+ * @brief 맵 업데이트 및 발행 함수
+ * @return 성공하면 true, 실패하면 false
+ *
+ * ## 이 함수가 하는 일:
+ * 1. 모든 스캔 데이터로부터 OccupancyGrid 맵 생성
+ * 2. 생성된 맵을 ROS 토픽으로 발행
+ *
+ * ## OccupancyGrid란?
+ * - 2D 그리드 맵 (격자 지도)
+ * - 각 셀(픽셀)의 값:
+ *   * 0: 빈 공간 (로봇이 지나갈 수 있음)
+ *   * 100: 장애물 (벽, 물체 등)
+ *   * -1: 미지의 영역 (아직 탐색 안 함)
+ * - 경로 계획(Path Planning)에 사용됨
+ *
+ * ## 최적화:
+ * - 구독자가 없으면 맵을 생성하지 않음 (CPU 절약)
+ * - 백그라운드 스레드에서 주기적으로 호출됨 (map_update_interval)
+ */
 bool SlamToolbox::updateMap()
 /*****************************************************************************/
 {
+  // ========== 1. 구독자 확인 (최적화) ==========
+  // 아무도 맵을 구독하지 않으면 생성할 필요 없음
   if (sst_->get_subscription_count() == 0) {
-    return true;
+    return true;  // 성공으로 처리
   }
+
+  // ========== 2. 맵 생성 (임계 영역) ==========
+  // smapper_mutex_: 맵을 생성하는 동안 새 스캔이 추가되지 않도록 보호
   boost::mutex::scoped_lock lock(smapper_mutex_);
+
+  // 모든 처리된 스캔들로부터 OccupancyGrid 생성
+  // resolution_: 맵 해상도 (예: 0.05 = 5cm/픽셀)
   OccupancyGrid * occ_grid = smapper_->getOccupancyGrid(resolution_);
   if (!occ_grid) {
+    // 맵 생성 실패 (스캔이 없거나, 메모리 부족 등)
     return false;
   }
 
+  // ========== 3. Karto 맵을 ROS 맵으로 변환 ==========
+  // Karto의 내부 형식 -> ROS nav_msgs::OccupancyGrid 메시지 형식
   vis_utils::toNavMap(occ_grid, map_.map);
 
-  // publish map as current
+  // ========== 4. 맵 발행 ==========
+  // 마지막 스캔의 타임스탬프를 맵에 설정
   map_.map.header.stamp = scan_header.stamp;
+
+  // OccupancyGrid 맵 발행 - 주 토픽
+  // 경로 계획, 시각화 등에 사용됨
   sst_->publish(
     std::move(std::make_unique<nav_msgs::msg::OccupancyGrid>(map_.map)));
+
+  // MapMetaData 발행 - 맵의 메타 정보 (크기, 해상도, 원점 등)
   sstm_->publish(
     std::move(std::make_unique<nav_msgs::msg::MapMetaData>(map_.map.info)));
 
+  // ========== 5. 메모리 정리 ==========
   delete occ_grid;
   occ_grid = nullptr;
+
   return true;
 }
 
@@ -484,77 +523,155 @@ tf2::Stamped<tf2::Transform> SlamToolbox::setTransformFromPoses(
 }
 
 /*****************************************************************************/
+/**
+ * @brief LocalizedRangeScan 객체 생성 함수
+ * @param laser 레이저 센서 객체
+ * @param scan ROS 레이저 스캔 메시지
+ * @param odom_pose Odometry로부터 얻은 로봇 위치
+ * @return 생성된 LocalizedRangeScan 포인터
+ *
+ * ## LocalizedRangeScan이란?
+ * - 레이저 스캔 데이터 + 로봇 위치를 결합한 객체
+ * - Karto SLAM 라이브러리가 처리할 수 있는 형식
+ *
+ * ## 이 함수가 하는 일:
+ * 1. ROS 스캔 메시지를 Karto 형식(double 벡터)으로 변환
+ * 2. 재처리 변환 적용 (이전 세션과 연결 시)
+ * 3. LocalizedRangeScan 객체 생성 및 초기화
+ *
+ * ## OdometricPose vs CorrectedPose:
+ * - OdometricPose: Odometry가 제공한 원본 위치 (오차 포함)
+ * - CorrectedPose: SLAM이 보정한 위치 (처음에는 동일, 나중에 업데이트)
+ */
 LocalizedRangeScan * SlamToolbox::getLocalizedRangeScan(
   LaserRangeFinder * laser,
   const sensor_msgs::msg::LaserScan::ConstSharedPtr & scan,
   Pose2 & odom_pose)
 /*****************************************************************************/
 {
-  // Create a vector of doubles for lib
+  // ========== 1. 스캔 데이터 변환 ==========
+  // ROS LaserScan -> Karto가 사용하는 double 벡터로 변환
+  // readings: 각 레이저 빔의 거리 측정값 배열
+  // isInverted(): 레이저가 뒤집혀 있는지 (센서 장착 방향에 따라)
   std::vector<kt_double> readings = laser_utils::scanToReadings(
     *scan, lasers_[scan->header.frame_id].isInverted());
 
-  // transform by the reprocessing transform
+  // ========== 2. 재처리 변환 적용 ==========
+  // 재처리 변환(reprocessing_transform_)이란?
+  // - 이전 세션과 새 세션의 odometry 프레임이 다를 때 사용
+  // - 예: 로봇을 껐다 켜면 odom이 (0, 0)으로 리셋되는데,
+  //   이전 맵과 연결하려면 좌표계를 맞춰야 함
+  //
+  // 변환 순서:
+  // 1. Karto Pose2 -> TF Transform (toTfPose)
+  // 2. 재처리 변환 곱하기 (행렬 곱셈)
+  // 3. TF Transform -> Karto Pose2 (toKartoPose)
   tf2::Transform pose_original = smapper_->toTfPose(odom_pose);
   tf2::Transform tf_pose_transformed = reprocessing_transform_ * pose_original;
   Pose2 transformed_pose = smapper_->toKartoPose(tf_pose_transformed);
 
-  // create localized range scan
+  // ========== 3. LocalizedRangeScan 생성 ==========
+  // 레이저 이름과 거리 측정값으로 객체 생성
   LocalizedRangeScan * range_scan = new LocalizedRangeScan(
     laser->GetName(), readings);
+
+  // Odometry 위치 설정
   range_scan->SetOdometricPose(transformed_pose);
+
+  // 보정된 위치도 처음에는 Odometry 위치와 동일
+  // 나중에 스캔 매칭이 성공하면 SLAM이 이 값을 업데이트함
   range_scan->SetCorrectedPose(transformed_pose);
+
+  // 타임스탬프 설정 (초 단위)
   range_scan->SetTime(rclcpp::Time(scan->header.stamp).nanoseconds()/1.e9);
+
   return range_scan;
 }
 
 /*****************************************************************************/
+/**
+ * @brief 스캔 처리 여부를 판단하는 필터 함수
+ * @param scan 레이저 스캔 메시지
+ * @param pose 현재 로봇 위치
+ * @return true면 이 스캔을 처리, false면 건너뜀
+ *
+ * ## 왜 모든 스캔을 처리하지 않나?
+ * 레이저 스캔은 초당 10~40회 정도 들어오지만, 모든 스캔을 처리하면:
+ * - 연산량이 너무 많아짐 (CPU 부하)
+ * - 로봇이 거의 안 움직였는데 새 노드를 추가하면 비효율적
+ * - 비슷한 위치의 스캔들이 중복되어 맵 품질 저하
+ *
+ * ## 스캔을 처리하는 조건 (모두 만족해야 함):
+ * 1. 첫 번째 스캔이거나
+ * 2. 일시정지 상태가 아니고
+ * 3. throttle 조건을 만족하고
+ * 4. 충분한 시간이 지났고
+ * 5. 로봇이 충분히 움직였을 때
+ */
 bool SlamToolbox::shouldProcessScan(
   const sensor_msgs::msg::LaserScan::ConstSharedPtr & scan,
   const Pose2 & pose)
 /*****************************************************************************/
 {
-  static Pose2 last_pose;
-  static rclcpp::Time last_scan_time = rclcpp::Time(0.);
+  // ===== static 변수들 (함수가 끝나도 값이 유지됨) =====
+  static Pose2 last_pose;  // 마지막으로 처리한 스캔의 위치
+  static rclcpp::Time last_scan_time = rclcpp::Time(0.);  // 마지막 처리 시간
+  // 최소 이동 거리의 제곱 (제곱근 계산을 피해 성능 향상)
   static double min_dist2 =
     smapper_->getMapper()->getParamMinimumTravelDistance() *
     smapper_->getMapper()->getParamMinimumTravelDistance();
-  static int scan_ctr = 0;
-  scan_ctr++;
+  static int scan_ctr = 0;  // 받은 스캔 개수 카운터
+  scan_ctr++;  // 스캔을 받을 때마다 증가
 
-  // we give it a pass on the first measurement to get the ball rolling
+  // ========== 1. 첫 번째 측정 체크 ==========
+  // 첫 스캔은 무조건 처리해야 SLAM이 시작됨
   if (first_measurement_) {
     last_scan_time = scan->header.stamp;
     last_pose = pose;
-    first_measurement_ = false;
-    return true;
+    first_measurement_ = false;  // 플래그 해제
+    return true;  // 무조건 처리!
   }
 
-  // we are in a paused mode, reject incomming information
+  // ========== 2. 일시정지 상태 체크 ==========
+  // 사용자가 일시정지를 요청했으면 새 스캔을 받지 않음
+  // 예: 맵 저장 중, 루프 클로저 최적화 중 등
   if (isPaused(NEW_MEASUREMENTS)) {
-    return false;
+    return false;  // 건너뜀
   }
 
-  // throttled out
+  // ========== 3. Throttle 체크 ==========
+  // throttle_scans_: N개 중 1개만 처리
+  // 예: throttle_scans_=2 이면 2개 중 1개만 처리 (50%)
+  //     throttle_scans_=3 이면 3개 중 1개만 처리 (33%)
   if ((scan_ctr % throttle_scans_) != 0) {
-    return false;
+    return false;  // 건너뜀
   }
 
-  // not enough time
+  // ========== 4. 시간 간격 체크 ==========
+  // minimum_time_interval_: 최소 시간 간격
+  // 너무 빠르게 스캔을 처리하면 연산 낭비
   if (rclcpp::Time(scan->header.stamp) - last_scan_time < minimum_time_interval_) {
-    return false;
+    return false;  // 건너뜀
   }
 
-  // check moved enough, within 10% for correction error
+  // ========== 5. 이동 거리 체크 (가장 중요!) ==========
+  // 로봇이 충분히 움직였는지 확인
+  // SquaredDistance: 두 위치 사이의 거리의 제곱
+  // (제곱근 계산 없이 빠르게 비교 가능)
   const double dist2 = last_pose.SquaredDistance(pose);
+
+  // 0.8 * min_dist2: 10% 여유를 둠 (보정 오차 고려)
+  // scan_ctr < 5: 처음 5개 스캔은 거리 체크 생략
+  //   (초기에는 맵이 없어서 위치 추정이 부정확할 수 있음)
   if (dist2 < 0.8 * min_dist2 || scan_ctr < 5) {
-    return false;
+    return false;  // 충분히 움직이지 않았으면 건너뜀
   }
 
-  last_pose = pose;
-  last_scan_time = scan->header.stamp;
+  // ========== 모든 조건을 통과! 이 스캔을 처리 ==========
+  last_pose = pose;  // 현재 위치 저장
+  last_scan_time = scan->header.stamp;  // 현재 시간 저장
 
-  return true;
+  return true;  // 처리하자!
 }
 
 /*****************************************************************************/
@@ -567,63 +684,126 @@ LocalizedRangeScan * SlamToolbox::addScan(
 }
 
 /*****************************************************************************/
+/**
+ * @brief 스캔을 맵에 추가하는 핵심 함수 - SLAM 알고리즘의 심장부!
+ * @param laser 레이저 센서 객체
+ * @param scan 레이저 스캔 데이터
+ * @param odom_pose Odometry로부터 얻은 로봇 위치
+ * @return 처리된 LocalizedRangeScan (실패 시 nullptr)
+ *
+ * ## 이 함수가 하는 일:
+ * 1. 스캔 + 위치를 결합한 LocalizedRangeScan 생성
+ * 2. 처리 모드에 따라 SLAM 알고리즘 실행
+ * 3. 성공하면 포즈 그래프에 추가 및 변환 업데이트
+ *
+ * ## 처리 모드 (processor_type_):
+ * - PROCESS: 일반 모드 - 스캔 매칭과 루프 클로저 수행
+ * - PROCESS_FIRST_NODE: 저장된 맵의 첫 노드와 매칭
+ * - PROCESS_NEAR_REGION: 지정된 위치 근처 노드들과 매칭
+ */
 LocalizedRangeScan * SlamToolbox::addScan(
   LaserRangeFinder * laser,
   const sensor_msgs::msg::LaserScan::ConstSharedPtr & scan,
   Pose2 & odom_pose)
 /*****************************************************************************/
 {
-  // get our localized range scan
+  // ========== 1. LocalizedRangeScan 생성 ==========
+  // 스캔 데이터와 위치 정보를 결합한 객체 생성
+  // Karto 라이브러리가 처리할 수 있는 형식으로 변환
   LocalizedRangeScan * range_scan = getLocalizedRangeScan(
     laser, scan, odom_pose);
 
-  // Add the localized range scan to the smapper
+  // ========== 2. SLAM 알고리즘 실행 (임계 영역) ==========
+  // smapper_mutex_: 여러 스레드가 동시에 맵을 수정하지 못하도록 보호
   boost::mutex::scoped_lock lock(smapper_mutex_);
-  bool processed = false, update_reprocessing_transform = false;
 
+  bool processed = false;  // 스캔 처리 성공 여부
+  bool update_reprocessing_transform = false;  // 재처리 변환 업데이트 필요 여부
+
+  // covariance: 위치 불확실성을 나타내는 공분산 행렬
+  // 스캔 매칭의 품질에 따라 SLAM 알고리즘이 계산함
   Matrix3 covariance;
-  covariance.SetToIdentity();
+  covariance.SetToIdentity();  // 단위 행렬로 초기화
+
+  // ========== 처리 모드에 따른 분기 ==========
 
   if (processor_type_ == PROCESS) {
+    // ===== 일반 처리 모드 =====
+    // Process(): Karto의 핵심 SLAM 함수
+    // - 스캔 매칭: 현재 스캔을 기존 맵과 비교하여 정확한 위치 계산
+    // - 루프 클로저 감지: 이전 방문 장소를 재방문했는지 확인
+    // - 포즈 그래프 최적화: 루프 클로저 발견 시 전체 경로 보정
     processed = smapper_->getMapper()->Process(range_scan, &covariance);
+
   } else if (processor_type_ == PROCESS_FIRST_NODE) {
+    // ===== 첫 노드에서 시작 모드 =====
+    // 저장된 맵의 첫 번째 노드(위치)에서 매핑을 재개할 때 사용
+    // "도킹(docking)" - 저장된 맵과 현재 센서 데이터를 연결
     processed = smapper_->getMapper()->ProcessAtDock(range_scan, &covariance);
-    processor_type_ = PROCESS;
-    update_reprocessing_transform = true;
+    processor_type_ = PROCESS;  // 다음부터는 일반 모드로 전환
+    update_reprocessing_transform = true;  // 변환 업데이트 필요
+
   } else if (processor_type_ == PROCESS_NEAR_REGION) {
+    // ===== 지정 위치 근처에서 시작 모드 =====
+    // 사용자가 지정한 위치(process_near_pose_) 근처에서 매핑 재개
     boost::mutex::scoped_lock l(pose_mutex_);
+
     if (!process_near_pose_) {
+      // 목표 위치가 설정되지 않았으면 에러
       RCLCPP_ERROR(get_logger(), "Process near region called without a "
         "valid region request. Ignoring scan.");
       return nullptr;
     }
+
+    // 스캔의 위치를 지정된 위치로 설정
     range_scan->SetOdometricPose(*process_near_pose_);
     range_scan->SetCorrectedPose(range_scan->GetOdometricPose());
-    process_near_pose_.reset(nullptr);
+    process_near_pose_.reset(nullptr);  // 한 번만 사용
+
+    // 지정된 위치 근처의 노드들과만 매칭 시도
+    // false: 각 노드와 하나씩 매칭 (빠름, 정확도 낮음)
+    // true: 여러 노드와 동시에 매칭 (느림, 정확도 높음)
     processed = smapper_->getMapper()->ProcessAgainstNodesNearBy(
       range_scan, false, &covariance);
     update_reprocessing_transform = true;
-    processor_type_ = PROCESS;
+    processor_type_ = PROCESS;  // 다음부터는 일반 모드
+
   } else {
+    // 유효하지 않은 처리 모드 - 프로그램 오류
     RCLCPP_FATAL(get_logger(),
       "SlamToolbox: No valid processor type set! Exiting.");
     exit(-1);
   }
 
-  // if successfully processed, create odom to map transformation
-  // and add our scan to storage
+  // ========== 3. 처리 성공 시 후속 작업 ==========
   if (processed) {
+    // 스캔 매칭 성공! 이제 결과를 저장하고 발행
+
+    // 인터랙티브 모드: 스캔을 저장해두었다가 나중에 수동 루프 클로저에 사용
     if (enable_interactive_mode_) {
       scan_holder_->addScan(*scan);
     }
 
+    // ===== map->odom 변환 계산 및 업데이트 =====
+    // 이것이 SLAM의 핵심 출력입니다!
+    // - GetCorrectedPose(): SLAM이 계산한 보정된 위치
+    // - odom_pose: Odometry가 제공한 원래 위치
+    // 두 위치의 차이로 map->odom 변환을 계산
     setTransformFromPoses(range_scan->GetCorrectedPose(), odom_pose,
       scan->header.stamp, update_reprocessing_transform);
+
+    // 스캔을 데이터셋에 추가 - 나중에 맵 생성 시 사용
     dataset_->Add(range_scan);
 
+    // 보정된 위치를 /pose 토픽으로 발행
+    // 다른 노드들이 로봇의 정확한 위치를 알 수 있도록
     publishPose(range_scan->GetCorrectedPose(), covariance, scan->header.stamp);
+
   } else {
-    delete range_scan;
+    // ===== 처리 실패 =====
+    // 스캔 매칭 실패 - 스캔이 맵과 잘 맞지 않음
+    // 원인: 로봇이 너무 빨리 움직임, 센서 오류, 동적 장애물 등
+    delete range_scan;  // 메모리 해제
     range_scan = nullptr;
   }
 
