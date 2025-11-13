@@ -15,6 +15,30 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+/**
+ * Karto SLAM SDK 헤더 파일
+ *
+ * 이 파일은 Karto SLAM 라이브러리의 핵심 구성 요소들을 정의합니다:
+ *
+ * 1. 센서 및 데이터 구조
+ *    - LaserRangeFinder: 레이저 거리 센서
+ *    - LocalizedRangeScan: 위치가 확정된 레이저 스캔
+ *    - OccupancyGrid: 점유 격자 맵
+ *
+ * 2. 스캔 매칭 (Scan Matching)
+ *    - ScanMatcher: 두 스캔을 정렬하여 상대 변환 계산
+ *    - 상관 관계 기반 스캔 매칭 알고리즘
+ *
+ * 3. 그래프 기반 SLAM
+ *    - Graph: 포즈 그래프 (노드와 엣지)
+ *    - Mapper: SLAM 전체 프로세스 관리
+ *    - ScanSolver: 그래프 최적화 인터페이스 (Ceres Solver가 구현)
+ *
+ * 4. 루프 클로저 (Loop Closure)
+ *    - 이전 방문 위치를 감지하고 그래프에 제약 조건 추가
+ *    - 누적 오차 보정
+ */
+
 #ifndef KARTO_SDK__KARTO_H_
 #define KARTO_SDK__KARTO_H_
 

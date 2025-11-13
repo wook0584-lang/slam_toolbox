@@ -15,6 +15,12 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+// Karto SLAM SDK 구현 파일
+//
+// Karto는 SRI International에서 개발한 SLAM 라이브러리입니다
+// 이 파일은 레이저 센서 데이터 처리, 스캔 매칭, 그래프 기반 SLAM의
+// 핵심 클래스들을 구현합니다
+
 #include <boost/serialization/export.hpp>
 #include <math.h>
 #include <assert.h>
@@ -160,9 +166,19 @@ std::ostream & operator<<(std::ostream & rStream, Exception & rException)
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
+// LaserRangeFinder::GetPointReadings 함수
+//
+// 레이저 거리 스캔 데이터를 2D 포인트 클라우드로 변환합니다
+// 이 함수는 레이저 센서의 거리 측정값을 실제 월드 좌표의 점들로 변환합니다
+//
+// 매개변수:
+// - pLocalizedRangeScan: 위치가 확정된 레이저 스캔 데이터
+// - pCoordinateConverter: 월드 좌표를 그리드 좌표로 변환하는 변환기 (옵션)
+// - ignoreThresholdPoints: 임계값을 벗어난 점들을 무시할지 여부
+// - flipY: Y축을 반전할지 여부
+//
+// 반환값: 2D 포인트들의 벡터
 ////////////////////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////////////////////
-
 const PointVectorDouble LaserRangeFinder::GetPointReadings(
   LocalizedRangeScan * pLocalizedRangeScan,
   CoordinateConverter * pCoordinateConverter,
@@ -171,29 +187,38 @@ const PointVectorDouble LaserRangeFinder::GetPointReadings(
 {
   PointVectorDouble pointReadings;
 
+  // 스캔이 수행된 센서의 포즈 (위치와 방향)
   Pose2 scanPose = pLocalizedRangeScan->GetSensorPose();
 
-  // compute point readings
+  // === 포인트 리딩 계산 ===
   kt_int32u beamNum = 0;
   kt_double * pRangeReadings = pLocalizedRangeScan->GetRangeReadings();
+
+  // 각 레이저 빔에 대해
   for (kt_int32u i = 0; i < m_NumberOfRangeReadings; i++, beamNum++) {
     kt_double rangeReading = pRangeReadings[i];
 
+    // 임계값 처리
     if (ignoreThresholdPoints) {
+      // 임계값을 벗어난 점은 건너뜀
       if (!math::InRange(rangeReading, GetMinimumRange(), GetRangeThreshold())) {
         continue;
       }
     } else {
+      // 거리 값을 최소/최대 범위로 클리핑
       rangeReading = math::Clip(rangeReading, GetMinimumRange(), GetRangeThreshold());
     }
 
+    // 이 빔의 각도 계산
+    // 센서 방향 + 최소 각도 + (빔 번호 × 각도 해상도)
     kt_double angle = scanPose.GetHeading() + GetMinimumAngle() + beamNum * GetAngularResolution();
 
+    // 극좌표(거리, 각도)를 직교 좌표(x, y)로 변환
     Vector2<kt_double> point;
-
     point.SetX(scanPose.GetX() + (rangeReading * cos(angle)));
     point.SetY(scanPose.GetY() + (rangeReading * sin(angle)));
 
+    // 월드 좌표를 그리드 좌표로 변환 (옵션)
     if (pCoordinateConverter != NULL) {
       Vector2<kt_int32s> gridPoint = pCoordinateConverter->WorldToGrid(point, flipY);
       point.SetX(gridPoint.GetX());
